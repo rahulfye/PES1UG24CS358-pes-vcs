@@ -1,3 +1,4 @@
+// tree_serialize: sorts entries by name for deterministic hashing
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
