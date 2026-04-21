@@ -1,3 +1,4 @@
+// util.c: hash conversion utilities
 #include <stdio.h>
 #include <string.h>
 #include "pes.h"
