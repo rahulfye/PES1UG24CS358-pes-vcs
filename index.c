@@ -1,3 +1,4 @@
+// index_load: parses text-based index file
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
