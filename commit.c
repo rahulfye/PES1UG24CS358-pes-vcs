@@ -1,3 +1,4 @@
+// commit_create: builds tree, reads parent, writes commit, updates HEAD
 // commit.c — Commit creation and history traversal
 //
 // Commit object format (stored as text, one field per line):
