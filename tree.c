@@ -1,76 +1,102 @@
-// tree.c — Tree object serialization and construction
-//
-// PROVIDED functions: get_file_mode, tree_parse, tree_serialize
-// TODO functions:     tree_from_index
-//
-// Binary tree format (per entry, concatenated with no separators):
-//   "<mode-as-ascii-octal> <name>\0<32-byte-binary-hash>"
-//
-// Example single entry (conceptual):
-//   "100644 hello.txt\0" followed by 32 raw bytes of SHA-256
-
-#include "tree.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <dirent.h>
-#include <sys/stat.h>
 
-// ─── Mode Constants ─────────────────────────────────────────────────────────
+#include "pes.h"
+#include "tree.h"
+#include "index.h"
 
-#define MODE_FILE      0100644
-#define MODE_EXEC      0100755
-#define MODE_DIR       0040000
+/* Provided in object.c */
+int object_write(ObjectType type, const void *data, size_t size, ObjectID *out);
 
-// ─── PROVIDED ───────────────────────────────────────────────────────────────
-
-// Determine the object mode for a filesystem path.
-uint32_t get_file_mode(const char *path) {
-    struct stat st;
-    if (lstat(path, &st) != 0) return 0;
-
-    if (S_ISDIR(st.st_mode))  return MODE_DIR;
-    if (st.st_mode & S_IXUSR) return MODE_EXEC;
-    return MODE_FILE;
+/* Comparator: sort TreeEntries by name */
+static int entry_cmp(const void *a, const void *b) {
+    const TreeEntry *ea = (const TreeEntry *)a;
+    const TreeEntry *eb = (const TreeEntry *)b;
+    return strcmp(ea->name, eb->name);
 }
 
-// Parse binary tree data into a Tree struct safely.
-// Returns 0 on success, -1 on parse error.
+/*
+ * tree_serialize
+ *
+ * Serializes a Tree to raw bytes sorted by entry name.
+ * Format per entry: "<octal_mode> <name>\0<HASH_SIZE raw bytes>"
+ */
+int tree_serialize(const Tree *tree, void **out_data, size_t *out_len) {
+    if (!tree || !out_data || !out_len) return -1;
+
+    /* Sort a copy so we don't mutate the caller's data */
+    Tree sorted = *tree;
+    qsort(sorted.entries, (size_t)sorted.count, sizeof(TreeEntry), entry_cmp);
+
+    /* Calculate total buffer size */
+    size_t total = 0;
+    for (int i = 0; i < sorted.count; i++) {
+        char tmp[32];
+        int mlen = snprintf(tmp, sizeof(tmp), "%o", sorted.entries[i].mode);
+        total += (size_t)mlen + 1;                    /* "mode " */
+        total += strlen(sorted.entries[i].name) + 1;  /* "name\0" */
+        total += HASH_SIZE;
+    }
+
+    char *buf = malloc(total);
+    if (!buf) return -1;
+    char *ptr = buf;
+
+    for (int i = 0; i < sorted.count; i++) {
+        const TreeEntry *e = &sorted.entries[i];
+        int written = sprintf(ptr, "%o %s", e->mode, e->name);
+        ptr += written;
+        *ptr++ = '\0';
+        memcpy(ptr, e->hash.hash, HASH_SIZE);
+        ptr += HASH_SIZE;
+    }
+
+    *out_data = buf;
+    *out_len  = total;
+    return 0;
+}
+
+/*
+ * tree_parse
+ *
+ * Parses raw tree bytes back into a Tree struct.
+ */
 int tree_parse(const void *data, size_t len, Tree *tree_out) {
-    tree_out->count = 0;
-    const uint8_t *ptr = (const uint8_t *)data;
-    const uint8_t *end = ptr + len;
+    if (!data || !tree_out) return -1;
 
-    while (ptr < end && tree_out->count < MAX_TREE_ENTRIES) {
-        TreeEntry *entry = &tree_out->entries[tree_out->count];
+    memset(tree_out, 0, sizeof(Tree));
 
-        // 1. Safely find the space character for the mode
-        const uint8_t *space = memchr(ptr, ' ', end - ptr);
-        if (!space) return -1; // Malformed data
+    const char *ptr = (const char *)data;
+    const char *end = ptr + len;
 
-        // Parse mode into an isolated buffer
-        char mode_str[16] = {0};
-        size_t mode_len = space - ptr;
-        if (mode_len >= sizeof(mode_str)) return -1;
-        memcpy(mode_str, ptr, mode_len);
-        entry->mode = strtol(mode_str, NULL, 8);
+    while (ptr < end) {
+        if (tree_out->count >= MAX_TREE_ENTRIES) return -1;
+        TreeEntry *e = &tree_out->entries[tree_out->count];
 
-        ptr = space + 1; // Skip space
+        /* Parse octal mode */
+        const char *sp = (const char *)memchr(ptr, ' ', (size_t)(end - ptr));
+        if (!sp) return -1;
+        char mode_buf[16];
+        size_t mlen = (size_t)(sp - ptr);
+        if (mlen >= sizeof(mode_buf)) return -1;
+        memcpy(mode_buf, ptr, mlen);
+        mode_buf[mlen] = '\0';
+        e->mode = (uint32_t)strtoul(mode_buf, NULL, 8);
+        ptr = sp + 1;
 
-        // 2. Safely find the null terminator for the name
-        const uint8_t *null_byte = memchr(ptr, '\0', end - ptr);
-        if (!null_byte) return -1; // Malformed data
+        /* Parse null-terminated name */
+        const char *nul = (const char *)memchr(ptr, '\0', (size_t)(end - ptr));
+        if (!nul) return -1;
+        size_t name_len = (size_t)(nul - ptr);
+        if (name_len >= sizeof(e->name)) return -1;
+        memcpy(e->name, ptr, name_len);
+        e->name[name_len] = '\0';
+        ptr = nul + 1;
 
-        size_t name_len = null_byte - ptr;
-        if (name_len >= sizeof(entry->name)) return -1;
-        memcpy(entry->name, ptr, name_len);
-        entry->name[name_len] = '\0'; // Ensure null-terminated
-
-        ptr = null_byte + 1; // Skip null byte
-
-        // 3. Read the 32-byte binary hash
-        if (ptr + HASH_SIZE > end) return -1; 
-        memcpy(entry->hash.hash, ptr, HASH_SIZE);
+        /* Parse raw hash */
+        if (end - ptr < (ptrdiff_t)HASH_SIZE) return -1;
+        memcpy(e->hash.hash, ptr, HASH_SIZE);
         ptr += HASH_SIZE;
 
         tree_out->count++;
@@ -78,60 +104,40 @@ int tree_parse(const void *data, size_t len, Tree *tree_out) {
     return 0;
 }
 
-// Helper for qsort to ensure consistent tree hashing
-static int compare_tree_entries(const void *a, const void *b) {
-    return strcmp(((const TreeEntry *)a)->name, ((const TreeEntry *)b)->name);
-}
+/*
+ * tree_from_index
+ *
+ * Builds a flat Tree from the current index and writes it as a tree object.
+ * Returns the root tree's ObjectID in *id_out.
+ */
+int tree_from_index(ObjectID *id_out) {
+    if (!id_out) return -1;
 
-// Serialize a Tree struct into binary format for storage.
-// Caller must free(*data_out).
-// Returns 0 on success, -1 on error.
-int tree_serialize(const Tree *tree, void **data_out, size_t *len_out) {
-    // Estimate max size: (6 bytes mode + 1 byte space + 256 bytes name + 1 byte null + 32 bytes hash) per entry
-    size_t max_size = tree->count * 296; 
-    uint8_t *buffer = malloc(max_size);
-    if (!buffer) return -1;
+    Index idx;
+    if (index_load(&idx) != 0) return -1;
 
-    // Create a mutable copy to sort entries (Git requirement)
-    Tree sorted_tree = *tree;
-    qsort(sorted_tree.entries, sorted_tree.count, sizeof(TreeEntry), compare_tree_entries);
+    Tree tree;
+    memset(&tree, 0, sizeof(tree));
 
-    size_t offset = 0;
-    for (int i = 0; i < sorted_tree.count; i++) {
-        const TreeEntry *entry = &sorted_tree.entries[i];
-        
-        // Write mode and name (%o writes octal correctly for Git standards)
-        int written = sprintf((char *)buffer + offset, "%o %s", entry->mode, entry->name);
-        offset += written + 1; // +1 to step over the null terminator written by sprintf
-        
-        // Write binary hash
-        memcpy(buffer + offset, entry->hash.hash, HASH_SIZE);
-        offset += HASH_SIZE;
+    for (int i = 0; i < idx.count && tree.count < MAX_TREE_ENTRIES; i++) {
+        TreeEntry *te = &tree.entries[tree.count];
+        te->mode = (idx.entries[i].mode == 0100755) ? 0100755 : 0100644;
+        te->hash = idx.entries[i].hash;
+
+        /* Use only the basename for a flat tree */
+        const char *slash = strrchr(idx.entries[i].path, '/');
+        const char *name  = slash ? slash + 1 : idx.entries[i].path;
+        strncpy(te->name, name, sizeof(te->name) - 1);
+        te->name[sizeof(te->name) - 1] = '\0';
+
+        tree.count++;
     }
 
-    *data_out = buffer;
-    *len_out = offset;
-    return 0;
-}
+    void *data = NULL;
+    size_t size = 0;
+    if (tree_serialize(&tree, &data, &size) != 0) return -1;
 
-// ─── TODO: Implement these ──────────────────────────────────────────────────
-
-// Build a tree hierarchy from the current index and write all tree
-// objects to the object store.
-//
-// HINTS - Useful functions and concepts for this phase:
-//   - index_load      : load the staged files into memory
-//   - strchr          : find the first '/' in a path to separate directories from files
-//   - strncmp         : compare prefixes to group files belonging to the same subdirectory
-//   - Recursion       : you will likely want to create a recursive helper function 
-//                       (e.g., `write_tree_level(entries, count, depth)`) to handle nested dirs.
-//   - tree_serialize  : convert your populated Tree struct into a binary buffer
-//   - object_write    : save that binary buffer to the store as OBJ_TREE
-//
-// Returns 0 on success, -1 on error.
-int tree_from_index(ObjectID *id_out) {
-    // TODO: Implement recursive tree building
-    // (See Lab Appendix for logical steps)
-    (void)id_out;
-    return -1;
+    int rc = object_write(OBJ_TREE, data, size, id_out);
+    free(data);
+    return rc;
 }

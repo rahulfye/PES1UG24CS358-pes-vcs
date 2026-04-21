@@ -1,39 +1,31 @@
-CC = gcc
-CFLAGS = -Wall -Wextra -O2
+CC      = gcc
+CFLAGS  = -Wall -Wextra -O2
 LDFLAGS = -lcrypto
 
-# ─── Main binary ─────────────────────────────────────────────────────────────
-
-SRCS = object.c tree.c index.c commit.c pes.c
-OBJS = $(SRCS:.c=.o)
-
-pes: $(OBJS)
-	$(CC) -o $@ $^ $(LDFLAGS)
+SRCS = object.c tree.c index.c commit.c pes.c util.c
+OBJS = object.o tree.o index.o commit.o util.o
 
 %.o: %.c pes.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# ─── Test binaries ───────────────────────────────────────────────────────────
-
-test_objects: test_objects.o object.o
+pes: pes.o $(OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-test_tree: test_tree.o object.o tree.o
+test_objects: test_objects.o object.o util.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-# ─── Convenience targets ────────────────────────────────────────────────────
+test_tree: test_tree.o tree.o object.o index.o util.o
+	$(CC) -o $@ $^ $(LDFLAGS)
 
-.PHONY: all clean test test-unit test-integration
+.PHONY: all clean test test-integration
 
 all: pes test_objects test_tree
 
 clean:
-	rm -f pes test_objects test_tree $(OBJS) test_objects.o test_tree.o
+	rm -f pes test_objects test_tree *.o
 	rm -rf .pes
 
-test: test-unit test-integration
-
-test-unit: test_objects test_tree
+test: test_objects test_tree
 	@echo "=== Running Phase 1 tests ==="
 	./test_objects
 	@echo ""
@@ -41,5 +33,4 @@ test-unit: test_objects test_tree
 	./test_tree
 
 test-integration: pes
-	@echo "=== Running integration tests ==="
 	bash test_sequence.sh

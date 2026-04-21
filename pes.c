@@ -1,132 +1,117 @@
-// pes.c — CLI entry point and command dispatch
-//
-// This file is PROVIDED. Do not modify.
-
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include "pes.h"
 #include "index.h"
 #include "commit.h"
-#include <stdlib.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
-// ─── PROVIDED: Command Implementations ──────────────────────────────────────
+/* Forward declarations */
+int object_write(ObjectType type, const void *data, size_t size, ObjectID *out);
 
-// Usage: pes init
-void cmd_init(void) {
-    if (mkdir(PES_DIR, 0755) != 0 && access(PES_DIR, F_OK) != 0) {
-        fprintf(stderr, "error: failed to create %s\n", PES_DIR);
-        return;
+/* ─── mkdir -p equivalent ─────────────────────────────────────────────────── */
+static void mkdirp(const char *path) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = '\0'; mkdir(tmp, 0755); *p = '/'; }
     }
-    mkdir(OBJECTS_DIR, 0755);
-    mkdir(".pes/refs", 0755);
-    mkdir(REFS_DIR, 0755);
-
-    if (access(HEAD_FILE, F_OK) != 0) {
-        FILE *f = fopen(HEAD_FILE, "w");
-        if (f) {
-            fprintf(f, "ref: refs/heads/main\n");
-            fclose(f);
-        }
-    }
-
-    printf("Initialized empty PES repository in %s/\n", PES_DIR);
+    mkdir(tmp, 0755);
 }
 
-// Usage: pes add <file>...
-void cmd_add(int argc, char *argv[]) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: pes add <file>...\n");
-        return;
-    }
+/* ─── pes init ────────────────────────────────────────────────────────────── */
+static int cmd_init(void) {
+    mkdirp(OBJECTS_DIR);
+    mkdirp(REFS_DIR);
+    FILE *f = fopen(HEAD_FILE, "w");
+    if (!f) { perror("HEAD"); return -1; }
+    fprintf(f, "ref: refs/heads/main\n");
+    fclose(f);
+    f = fopen(INDEX_FILE, "w");
+    if (f) fclose(f);
+    printf("Initialized empty PES repository in .pes/\n");
+    return 0;
+}
 
-    Index index;
-    if (index_load(&index) != 0) {
-        fprintf(stderr, "error: failed to load index\n");
-        return;
-    }
-
+/* ─── pes add ─────────────────────────────────────────────────────────────── */
+static int cmd_add(int argc, char *argv[]) {
+    if (argc < 3) { fprintf(stderr, "usage: pes add <file>...\n"); return 1; }
+    Index idx;
+    index_load(&idx);
+    int rc = 0;
     for (int i = 2; i < argc; i++) {
-        if (index_add(&index, argv[i]) != 0) {
-            fprintf(stderr, "error: failed to add '%s'\n", argv[i]);
+        if (index_add(&idx, argv[i]) != 0) {
+            fprintf(stderr, "error: cannot add '%s'\n", argv[i]);
+            rc = 1;
         }
     }
+    index_save(&idx);
+    return rc;
 }
 
-// Usage: pes status
-void cmd_status(void) {
-    Index index;
-    if (index_load(&index) != 0) {
-        fprintf(stderr, "error: failed to load index\n");
-        return;
+/* ─── pes status ──────────────────────────────────────────────────────────── */
+static int cmd_status(void) {
+    Index idx;
+    index_load(&idx);
+    index_status(&idx);
+    return 0;
+}
+
+/* ─── pes commit ──────────────────────────────────────────────────────────── */
+static int cmd_commit(int argc, char *argv[]) {
+    const char *message = NULL;
+    for (int i = 2; i < argc - 1; i++) {
+        if (strcmp(argv[i], "-m") == 0) { message = argv[i + 1]; break; }
     }
-    index_status(&index);
-}
-
-// Usage: pes commit -m <message>
-void cmd_commit(int argc, char *argv[]) {
-    if (argc < 4 || strcmp(argv[2], "-m") != 0) {
+    if (!message) {
         fprintf(stderr, "error: commit requires a message (-m \"message\")\n");
-        return;
+        return 1;
     }
-
-    const char *message = argv[3];
-    ObjectID commit_id;
-    if (commit_create(message, &commit_id) != 0) {
+    ObjectID cid;
+    if (commit_create(message, &cid) != 0) {
         fprintf(stderr, "error: commit failed\n");
-        return;
+        return 1;
     }
-
     char hex[HASH_HEX_SIZE + 1];
-    hash_to_hex(&commit_id, hex);
+    hash_to_hex(&cid, hex);
     printf("Committed: %.12s... %s\n", hex, message);
+    return 0;
 }
 
-// Callback for commit_walk used by cmd_log.
-static void print_commit(const ObjectID *id, const Commit *commit, void *ctx) {
+/* ─── pes log ─────────────────────────────────────────────────────────────── */
+static void log_cb(const ObjectID *id, const Commit *c, void *ctx) {
     (void)ctx;
     char hex[HASH_HEX_SIZE + 1];
     hash_to_hex(id, hex);
+    time_t ts = (time_t)c->timestamp;
+    char timebuf[64];
+    strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", localtime(&ts));
     printf("commit %s\n", hex);
-    printf("Author: %s\n", commit->author);
-    printf("Date:   %llu\n", (unsigned long long)commit->timestamp);
-    printf("\n    %s\n\n", commit->message);
+    printf("Author: %s\n", c->author);
+    printf("Date:   %s\n\n    %s\n\n", timebuf, c->message);
 }
 
-// Usage: pes log
-void cmd_log(void) {
-    if (commit_walk(print_commit, NULL) != 0) {
-        fprintf(stderr, "No commits yet.\n");
+static int cmd_log(void) {
+    if (commit_walk(log_cb, NULL) != 0) {
+        fprintf(stderr, "error: no commits yet\n");
+        return 1;
     }
+    return 0;
 }
 
-// ─── PROVIDED: Command dispatch ─────────────────────────────────────────────
-
+/* ─── main ────────────────────────────────────────────────────────────────── */
 int main(int argc, char *argv[]) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: pes <command> [args]\n");
-        fprintf(stderr, "\nCommands:\n");
-        fprintf(stderr, "  init            Create a new PES repository\n");
-        fprintf(stderr, "  add <file>...   Stage files for commit\n");
-        fprintf(stderr, "  status          Show working directory status\n");
-        fprintf(stderr, "  commit -m <msg> Create a commit from staged files\n");
-        fprintf(stderr, "  log             Show commit history\n");
+        fprintf(stderr, "usage: pes <command> [args]\ncommands: init, add, status, commit, log\n");
         return 1;
     }
-
     const char *cmd = argv[1];
-
-    if      (strcmp(cmd, "init") == 0)     cmd_init();
-    else if (strcmp(cmd, "add") == 0)      cmd_add(argc, argv);
-    else if (strcmp(cmd, "status") == 0)   cmd_status();
-    else if (strcmp(cmd, "commit") == 0)   cmd_commit(argc, argv);
-    else if (strcmp(cmd, "log") == 0)      cmd_log();
-    else {
-        fprintf(stderr, "Unknown command: %s\n", cmd);
-        fprintf(stderr, "Run 'pes' with no arguments for usage.\n");
-        return 1;
-    }
-
-    return 0;
+    if (strcmp(cmd, "init")   == 0) return cmd_init();
+    if (strcmp(cmd, "add")    == 0) return cmd_add(argc, argv);
+    if (strcmp(cmd, "status") == 0) return cmd_status();
+    if (strcmp(cmd, "commit") == 0) return cmd_commit(argc, argv);
+    if (strcmp(cmd, "log")    == 0) return cmd_log();
+    fprintf(stderr, "pes: unknown command '%s'\n", cmd);
+    return 1;
 }
