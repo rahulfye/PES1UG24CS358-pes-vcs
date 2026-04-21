@@ -142,3 +142,4 @@ int tree_from_index(ObjectID *id_out) {
     free(data);
     return rc;
 }
+// tree.c: complete tree object implementation
