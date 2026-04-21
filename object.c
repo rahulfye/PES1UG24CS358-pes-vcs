@@ -114,3 +114,4 @@ int object_read(const ObjectID *id, ObjectType *type, void **data, size_t *size)
     free(buffer);
     return 0;
 }
+// Phase 1: object store implementation complete
