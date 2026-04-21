@@ -193,3 +193,4 @@ int index_status(const Index *idx) {
 
     return 0;
 }
+// index_status: compares working dir against index
