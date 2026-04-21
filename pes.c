@@ -116,3 +116,4 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "pes: unknown command '%s'\n", cmd);
     return 1;
 }
+// pes log: walks commit history and prints formatted output
